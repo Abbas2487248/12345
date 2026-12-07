@@ -22,13 +22,9 @@ jobs:
             epiphany-browser \
             fonts-dejavu-core
 
-      - name: Configure desktop, VNC and browser fallback
-        env:
-          VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+      - name: Configure desktop without password
         run: |
           set -euo pipefail
-
-          : "${VNC_PASSWORD:?VNC_PASSWORD secret is missing}"
 
           mkdir -p "$HOME/.vnc"
           mkdir -p "$HOME/.local/bin"
@@ -36,9 +32,6 @@ jobs:
 
           touch "$HOME/.Xresources"
           touch "$HOME/.Xauthority"
-
-          printf '%s\n' "$VNC_PASSWORD" | vncpasswd -f > "$HOME/.vnc/passwd"
-          chmod 600 "$HOME/.vnc/passwd"
 
           cat > "$HOME/.vnc/xstartup" <<'EOF'
           #!/bin/sh
@@ -58,30 +51,57 @@ jobs:
               exec epiphany-browser "$URL"
           fi
 
-          echo "No supported browser found."
+          echo "Browser not found"
           exit 1
           EOF
 
           chmod +x "$HOME/.local/bin/browser-fallback"
 
-      - name: Start services and expose with Cloudflare
+          cat > "$HOME/.local/share/applications/browser-fallback.desktop" <<EOF
+          [Desktop Entry]
+          Name=Web Browser
+          Exec=$HOME/.local/bin/browser-fallback %u
+          Terminal=false
+          Type=Application
+          Categories=Network;WebBrowser;
+          EOF
+
+      - name: Start VNC Desktop
         run: |
           set -euo pipefail
 
-          vncserver :1 -geometry 1280x720 -depth 24 -localhost yes
-          sleep 3
+          vncserver :1 \
+            -geometry 1280x720 \
+            -depth 24 \
+            -localhost yes \
+            -SecurityTypes None
 
-          websockify --web=/usr/share/novnc/ 6080 localhost:5901 \
+          sleep 5
+
+          websockify \
+            --web=/usr/share/novnc/ \
+            6080 localhost:5901 \
             >/tmp/websockify.log 2>&1 &
 
           sleep 3
+
+          echo "VNC and noVNC started"
+
+      - name: Start Cloudflare Tunnel
+        run: |
+          set -euo pipefail
+
+          echo "Downloading Cloudflared..."
 
           curl -fL --retry 3 \
             -o cloudflared \
             https://github.com/Abbas2487248/Abbas_Saad/releases/download/2026.12.0/cloudflared-linux-amd64
 
           chmod +x cloudflared
+
           ./cloudflared --version
+
+          echo "Starting Cloudflare Tunnel..."
 
           nohup ./cloudflared tunnel \
             --url http://127.0.0.1:6080 \
@@ -91,9 +111,13 @@ jobs:
 
           PUBLIC_URL=""
 
-          for i in $(seq 1 60); do
-            PUBLIC_URL=$(grep -oE 'https://[-a-z0-9]+\.trycloudflare\.com' \
-              /tmp/cloudflared.log | head -n 1 || true)
+          for i in $(seq 1 90); do
+
+            PUBLIC_URL=$(
+              grep -hoE 'https://[-a-z0-9]+\.trycloudflare\.com' \
+              /tmp/cloudflared.log /tmp/cloudflared.stdout 2>/dev/null |
+              head -n 1 || true
+            )
 
             if [ -n "$PUBLIC_URL" ]; then
               break
@@ -103,6 +127,7 @@ jobs:
           done
 
           if [ -z "$PUBLIC_URL" ]; then
+            echo "Cloudflare Tunnel failed"
             cat /tmp/cloudflared.log || true
             cat /tmp/cloudflared.stdout || true
             exit 1
@@ -110,9 +135,16 @@ jobs:
 
           DESKTOP_URL="${PUBLIC_URL}/vnc.html?autoconnect=true&resize=remote"
 
-          echo "Desktop URL: $DESKTOP_URL"
+          echo "=================================="
+          echo "WEB DESKTOP IS READY"
+          echo "$DESKTOP_URL"
+          echo "=================================="
 
           echo "## Web Desktop" >> "$GITHUB_STEP_SUMMARY"
-          echo "[Open Desktop]($DESKTOP_URL)" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "[OPEN DESKTOP]($DESKTOP_URL)" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Keep Desktop Running
+        run: |
+          echo "Desktop is running for 6 hours"
           sleep 21600
