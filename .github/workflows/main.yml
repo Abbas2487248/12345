@@ -1,0 +1,179 @@
+name: Web Desktop with noVNC & Cloudflare Tunnel
+
+on:
+workflow_dispatch:
+
+jobs:
+desktop:
+runs-on: ubuntu-latest
+timeout-minutes: 360
+
+steps:
+  - name: Install required packages
+    run: |
+      set -e
+      sudo apt-get update
+      sudo apt-get install -y \
+        xfce4 xfce4-goodies \
+        tigervnc-standalone-server \
+        novnc websockify \
+        dbus-x11 x11-xserver-utils \
+        xdg-utils \
+        curl jq \
+        epiphany-browser \
+        fonts-dejavu-core
+
+  - name: Configure desktop, VNC and browser fallback
+    env:
+      VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+    run: |
+      set -euo pipefail
+
+      : "${VNC_PASSWORD:?Please configure VNC_PASSWORD in GitHub Secrets}"
+
+      mkdir -p "$HOME/.vnc"
+      mkdir -p "$HOME/.local/bin"
+      mkdir -p "$HOME/.local/share/applications"
+
+      touch "$HOME/.Xresources"
+      touch "$HOME/.Xauthority"
+
+      # VNC password
+      printf '%s\n' "$VNC_PASSWORD" | vncpasswd -f > "$HOME/.vnc/passwd"
+      chmod 600 "$HOME/.vnc/passwd"
+
+      # XFCE startup
+      cat > "$HOME/.vnc/xstartup" <<'EOF'
+      #!/bin/sh
+      unset SESSION_MANAGER
+      unset DBUS_SESSION_BUS_ADDRESS
+      touch "$HOME/.Xresources"
+      xrdb "$HOME/.Xresources"
+      exec dbus-launch --exit-with-session startxfce4
+      EOF
+
+      chmod +x "$HOME/.vnc/xstartup"
+
+      # Browser fallback wrapper
+      cat > "$HOME/.local/bin/browser-fallback" <<'EOF'
+      #!/bin/sh
+      URL="${1:-https://www.google.com}"
+
+      if command -v epiphany-browser >/dev/null 2>&1; then
+          exec epiphany-browser "$URL"
+      fi
+
+      if command -v firefox >/dev/null 2>&1; then
+          exec firefox "$URL"
+      fi
+
+      if command -v chromium >/dev/null 2>&1; then
+          exec chromium "$URL"
+      fi
+
+      if command -v chromium-browser >/dev/null 2>&1; then
+          exec chromium-browser "$URL"
+      fi
+
+      if command -v google-chrome >/dev/null 2>&1; then
+          exec google-chrome "$URL"
+      fi
+
+      echo "No supported browser found."
+      exit 1
+      EOF
+
+      chmod +x "$HOME/.local/bin/browser-fallback"
+
+      # Default browser desktop file
+      cat > "$HOME/.local/share/applications/browser-fallback.desktop" <<EOF
+      [Desktop Entry]
+      Name=Web Browser
+      Comment=Fallback Web Browser
+      Exec=$HOME/.local/bin/browser-fallback %u
+      Terminal=false
+      Type=Application
+      Categories=Network;WebBrowser;
+      MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
+      EOF
+
+      xdg-mime default browser-fallback.desktop x-scheme-handler/http || true
+      xdg-mime default browser-fallback.desktop x-scheme-handler/https || true
+      xdg-mime default browser-fallback.desktop text/html || true
+      xdg-settings set default-web-browser browser-fallback.desktop || true
+
+  - name: Start services and expose with Cloudflare
+    run: |
+      set -euo pipefail
+
+      echo "Starting VNC Desktop..."
+
+      # Start VNC display :1 -> port 5901
+      vncserver :1 -geometry 1280x720 -depth 24 -localhost yes
+      sleep 3
+
+      # Start noVNC proxy
+      websockify --web=/usr/share/novnc/ 6080 localhost:5901 \
+        >/tmp/websockify.log 2>&1 &
+
+      sleep 3
+
+      # Download Cloudflared from Abbas_Saad
+      echo "Downloading Cloudflared from private release mirror..."
+
+      curl -fL --retry 3 \
+        -o cloudflared \
+        https://github.com/Abbas2487248/Abbas_Saad/releases/download/2026.12.0/cloudflared-linux-amd64
+
+      chmod +x cloudflared
+
+      # Verify Cloudflared
+      ./cloudflared --version
+
+      echo "Starting Cloudflare Tunnel..."
+
+      # Start tunnel
+      nohup ./cloudflared tunnel \
+        --url http://127.0.0.1:6080 \
+        --no-autoupdate \
+        --logfile /tmp/cloudflared.log \
+        >/tmp/cloudflared.stdout 2>&1 &
+
+      # Wait for public URL
+      PUBLIC_URL=""
+
+      for i in $(seq 1 60); do
+        PUBLIC_URL=$(grep -oE 'https://[-a-z0-9]+\.trycloudflare\.com' \
+          /tmp/cloudflared.log | head -n 1 || true)
+
+        if [ -n "$PUBLIC_URL" ]; then
+          break
+        fi
+
+        sleep 2
+      done
+
+      if [ -z "$PUBLIC_URL" ]; then
+        echo "Cloudflared failed."
+        echo "--- cloudflared.log ---"
+        cat /tmp/cloudflared.log || true
+        echo "--- cloudflared.stdout ---"
+        cat /tmp/cloudflared.stdout || true
+        exit 1
+      fi
+
+      DESKTOP_URL="${PUBLIC_URL}/vnc.html?autoconnect=true&resize=remote"
+
+      echo ""
+      echo "=========================================="
+      echo "       WEB DESKTOP IS READY!"
+      echo "=========================================="
+      echo "Desktop URL: $DESKTOP_URL"
+      echo "=========================================="
+
+      echo "## Web Desktop" >> "$GITHUB_STEP_SUMMARY"
+      echo "" >> "$GITHUB_STEP_SUMMARY"
+      echo "[Open Desktop]($DESKTOP_URL)" >> "$GITHUB_STEP_SUMMARY"
+
+      # Keep job alive for 6 hours
+      sleep 21600
